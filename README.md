@@ -315,6 +315,7 @@ Because the class name isn't known yet, these errors name only the method.
 - An omitted argument has a default value that can't be printed. Literals can be printed, including objects and arrays made only of literals, such as `{ timeout: 5, tags: ["a"] }`. Anything that needs evaluating can't, such as `Mode.Auto`, `{ timeout: DEFAULT_TIMEOUT }` or `{ ...base }`.
 - A `values` selector throws. The rejection is a descriptive error with the original error as `cause`.
 - A `values` selector returns a promise.
+- The method uses named placeholders, but the decorator can't read its parameter list. This is a limit of the decorator rather than a mistake in the description, so it doesn't stop other specs that import the class from loading.
 
 ---
 

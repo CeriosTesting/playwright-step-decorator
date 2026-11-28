@@ -93,7 +93,7 @@ let decoratorModulePath: string | undefined;
 export function stepResult(): Promise<void>;
 export function stepResult<T>(factory: () => T): Promise<Awaited<T>>;
 export function stepResult<T>(value: NonFunctionValue<T>): Promise<Awaited<T>>;
-export function stepResult(valueOrFactory?: unknown) {
+export function stepResult(valueOrFactory?: unknown): Promise<unknown> {
 	if (typeof valueOrFactory === "function") {
 		return Promise.resolve().then(valueOrFactory as () => unknown);
 	}
@@ -164,6 +164,7 @@ export function stepResult(valueOrFactory?: unknown) {
  * - An index placeholder is beyond the arguments that were passed.
  * - A property in a placeholder doesn't exist, or an omitted default value can't be printed.
  * - A selector throws or returns a promise. Selectors must be synchronous.
+ * - The method uses named placeholders, but its parameter list uses syntax the decorator can't read.
  */
 export function step(): GenericStepDecorator;
 export function step(options: StepOptions): GenericStepDecorator;
@@ -172,20 +173,23 @@ export function step<const Description extends string, Args extends unknown[]>(
 	options: StepOptionsWithValues<Description, Args>
 ): StepDecorator<Args>;
 export function step(description: string, options?: StepOptions): GenericStepDecorator;
-export function step(descriptionOrOptions?: StepDescriptionOrOptions, options?: RuntimeStepOptions) {
+export function step(
+	descriptionOrOptions?: StepDescriptionOrOptions,
+	options?: RuntimeStepOptions
+): GenericStepDecorator {
 	const description = typeof descriptionOrOptions === "string" ? descriptionOrOptions : undefined;
 	const resolvedOptions = typeof descriptionOrOptions === "string" ? options : (descriptionOrOptions ?? options);
 
 	return createStepDecorator(description, resolvedOptions);
 }
 
-function createStepDecorator(description?: string, options?: RuntimeStepOptions) {
+function createStepDecorator(description?: string, options?: RuntimeStepOptions): GenericStepDecorator {
 	const { values, ...stepOptions } = options ?? {};
 
-	return function <This extends { constructor: { name: string } }, Args extends unknown[], ReturnType>(
+	return function <This, Args extends unknown[], ReturnType>(
 		target: StepMethod<This, Args, ReturnType>,
 		context: ClassMethodDecoratorContext<This, StepMethod<This, Args, ReturnType>>
-	) {
+	): StepMethod<This, Args, ReturnType> {
 		// Everything that depends only on the source runs here, once, so a broken description fails when the class is
 		// defined. The class name isn't available yet, so these errors name only the method.
 		const definitionName = String(context.name);
@@ -197,6 +201,9 @@ function createStepDecorator(description?: string, options?: RuntimeStepOptions)
 		// Async so that a description that can't be resolved for this call rejects instead of throwing synchronously.
 		return async function replacementMethod(this: This, ...args: Args) {
 			const methodName = getMethodName(this, context);
+			if (isUnparseableSignature(parameterLookup)) {
+				throw unparseableSignatureError(methodName, parameterLookup);
+			}
 			const formattedDescription = description
 				? formatDescription(methodName, description, tokens, parameterLookup, args, values)
 				: methodName;
@@ -287,7 +294,7 @@ function captureCallSiteLocation(): { file: string; line: number; column: number
 }
 
 function extractStackFrameLocation(stackLine: string): { file: string; line: number; column: number } | undefined {
-	const match = stackLine.match(/\((.+):(\d+):(\d+)\)$/) || stackLine.match(/at\s+(?:async\s+)?(.+):(\d+):(\d+)$/);
+	const match = stackLine.match(/\((.+):(\d+):(\d+)\)$/) ?? stackLine.match(/at\s+(?:async\s+)?(.+):(\d+):(\d+)$/);
 	if (!match) {
 		return undefined;
 	}
@@ -387,7 +394,7 @@ function tokenizeDescription(description: string, hasValues: boolean): Placehold
 		}
 	}
 
-	const overlapsValueToken = (start: number, end: number) =>
+	const overlapsValueToken = (start: number, end: number): boolean =>
 		valueTokens.some(token => start < token.end && token.start < end);
 
 	const argumentTokens: PlaceholderToken[] = [];
@@ -410,11 +417,26 @@ function isValidValuePlaceholderKey(key: string): boolean {
 	return key !== "" && !/[ \t\n{}[\]]/u.test(key);
 }
 
+/** Named placeholders of a method whose parameter list couldn't be parsed. Each call of the method rejects. */
+type UnparseableSignature = { unparseablePlaceholders: string[] };
+
+function isUnparseableSignature(lookup: NamedParameterLookup | UnparseableSignature): lookup is UnparseableSignature {
+	return "unparseablePlaceholders" in lookup;
+}
+
+function unparseableSignatureError(methodName: string, { unparseablePlaceholders }: UnparseableSignature): Error {
+	return new Error(
+		`Unable to parse the parameter list for method '${methodName}' while resolving named @step placeholders (${unparseablePlaceholders.join(", ")}). ` +
+			`Named placeholders support identifier parameters, default values, and rest parameters. ` +
+			`Use index placeholders like [[0]] when the signature uses destructuring or other unsupported syntax.`
+	);
+}
+
 function createNamedParameterLookup(
 	target: Function,
 	methodName: string,
 	tokens: PlaceholderToken[]
-): Map<string, { defaultValue?: ParsedDefaultValue; index: number; isRest: boolean }> {
+): Map<string, { defaultValue?: ParsedDefaultValue; index: number; isRest: boolean }> | UnparseableSignature {
 	const namedPlaceholderRoots = Array.from(
 		new Set(tokens.flatMap(token => (token.kind === "named" ? [token.path.split(".")[0]] : [])))
 	);
@@ -422,13 +444,11 @@ function createNamedParameterLookup(
 		return new Map();
 	}
 
-	const parsedParameters = parseFunctionParameters(target);
+	const parsedParameters = parseFunctionParameters(target.toString());
 	if (!parsedParameters) {
-		throw new Error(
-			`Unable to parse the parameter list for method '${methodName}' while resolving named @step placeholders (${namedPlaceholderRoots.join(", ")}). ` +
-				`Named placeholders support identifier parameters, default values, and rest parameters. ` +
-				`Use index placeholders like [[0]] when the signature uses destructuring or other unsupported syntax.`
-		);
+		// Not a mistake in the description but a signature this parser can't read. Failing here would stop every spec
+		// that imports the class from loading, so only calls of this method fail.
+		return { unparseablePlaceholders: namedPlaceholderRoots };
 	}
 
 	const parameterLookup = new Map<string, { defaultValue?: ParsedDefaultValue; index: number; isRest: boolean }>();
@@ -480,11 +500,17 @@ function validateIndexPlaceholders(target: Function, methodName: string, tokens:
 	}
 
 	const source = target.toString();
-	if (source.includes("[native code]") || /\barguments\b/u.test(source)) {
+	if (source.includes("[native code]")) {
 		return;
 	}
 
-	const parameters = parseFunctionParameters(target);
+	// A computed key before the parameter list can hold other step descriptions, so it is left out of this check.
+	const parameterListStart = locateParameterList(source)?.open;
+	if (/\barguments\b/u.test(parameterListStart === undefined ? source : source.slice(parameterListStart))) {
+		return;
+	}
+
+	const parameters = parseFunctionParameters(source);
 	if (!parameters || parameters.some(isRestParameter)) {
 		return;
 	}
@@ -523,19 +549,18 @@ function validateValueSelectors(
 	}
 }
 
-function parseFunctionParameters(target: Function): ParsedParameter[] | undefined {
-	const fnStr = target.toString();
-	const openParenIndex = fnStr.indexOf("(");
-	if (openParenIndex === -1) {
+function parseFunctionParameters(fnStr: string): ParsedParameter[] | undefined {
+	const bareArrowParameter = BARE_ARROW_PARAMETER.exec(fnStr)?.[1];
+	if (bareArrowParameter !== undefined) {
+		return [{ kind: "named", index: 0, isRest: false, name: bareArrowParameter }];
+	}
+
+	const span = locateParameterList(fnStr);
+	if (!span) {
 		return undefined;
 	}
 
-	const closeParenIndex = findMatchingClosingParen(fnStr, openParenIndex);
-	if (closeParenIndex === -1) {
-		return undefined;
-	}
-
-	const rawParameters = splitTopLevel(fnStr.slice(openParenIndex + 1, closeParenIndex), ",");
+	const rawParameters = splitParameters(fnStr.slice(span.open + 1, span.close));
 	if (!rawParameters) {
 		return undefined;
 	}
@@ -545,41 +570,198 @@ function parseFunctionParameters(target: Function): ParsedParameter[] | undefine
 		.filter((parameter): parameter is ParsedParameter => parameter !== undefined);
 }
 
+// An arrow function whose only parameter has no parentheses, such as `user => user.name`.
+const BARE_ARROW_PARAMETER = /^\s*(?:async\s+)?([\p{ID_Start}_$][\p{ID_Continue}$‌‍]*)\s*=>/u;
+// What may follow a parameter list: whitespace and comments, then a function body or an arrow.
+const AFTER_PARAMETER_LIST = /^(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*(?:\n|$))*(\{|=>)/u;
+// Caps the compiles spent searching one method's source, so that a pathological source can't stall class definition.
+const PARAMETER_LIST_SEARCH_LIMIT = 2000;
+
+type ParameterListSpan = { open: number; close: number };
+
+/**
+ * Asks the JavaScript engine whether source text is valid by compiling it into a function that is never called, so no
+ * code from the decorated method runs. The engine parses `parameters` on its own, so it can't reach into `body`.
+ *
+ * @returns `true` if it compiles, `false` for a syntax error, or `undefined` if the runtime forbids compiling strings,
+ * for example under `--disallow-code-generation-from-strings`.
+ */
+function compiles(parameters: string, body: string): boolean | undefined {
+	try {
+		// oxlint-disable-next-line no-implied-eval, no-new-func -- compiled to check syntax, never called.
+		return typeof new Function(parameters, body) === "function";
+	} catch (error) {
+		return error instanceof SyntaxError ? false : undefined;
+	}
+}
+
+/**
+ * Whether `text` is exactly a parameter list. The first compile parses it on its own, so nothing in it can close the
+ * list early and reach outside it. But the engine ends that list with a line break, which closes a line comment still
+ * open at the end of `text`, so `first // note` would pass. The second compile has no such line break, so the open
+ * comment swallows the closing `){})` and fails.
+ */
+function isParameterListText(text: string): boolean | undefined {
+	const prepared = prepareForEngine(text);
+	const alone = compiles(prepared, "");
+	return alone === true ? compiles("", `(function(${prepared}){})`) : alone;
+}
+
+/**
+ * Rewrites syntax that only compiles in its original place, so that the engine can check it on its own: private names
+ * (`#secret`) become plain names, `super` becomes `this` and `import.meta` an identifier. Every character keeps its
+ * index, so positions found in the result apply to the original. Text inside strings and comments changes too, which
+ * doesn't change whether the text compiles.
+ */
+function prepareForEngine(text: string): string {
+	return text
+		.replace(/#/gu, "_")
+		.replace(/\bsuper\b/gu, "this ")
+		.replace(/\bimport[ \t]*\.[ \t]*meta\b/gu, match => "_".repeat(match.length));
+}
+
+/**
+ * Finds the parentheses around a function's parameter list. The scanner can't always tell a `/` that divides from one
+ * that starts a regex, so its answer is checked with the engine. If the engine rejects it, the engine searches for the
+ * split instead. The scanner's answer is the last resort, for parameters that only compile inside their class, such as
+ * a default that reads a private field, and for runtimes that can't compile strings.
+ */
+function locateParameterList(source: string): ParameterListSpan | undefined {
+	const open = findParameterListStart(source);
+	const close = open === -1 ? -1 : findMatchingClosingParen(source, open);
+	const guess = close === -1 ? undefined : { open, close };
+
+	if (guess && checkParameterList(source, guess) !== false) {
+		return guess;
+	}
+	return searchParameterList(source) ?? guess;
+}
+
+/**
+ * Checks with the engine that `span` is the parameter list of `source`: the text before it is a complete function or
+ * method head, the text inside is a valid parameter list, and a body or arrow follows.
+ *
+ * @returns Whether it is, or `undefined` if the engine can't be asked.
+ */
+function checkParameterList(source: string, { open, close }: ParameterListSpan): boolean | undefined {
+	const body = AFTER_PARAMETER_LIST.exec(source.slice(close + 1))?.[1];
+	if (body === undefined) {
+		return false;
+	}
+
+	const parameters = source.slice(open + 1, close);
+	const listCompiles = isParameterListText(parameters);
+	if (listCompiles !== true) {
+		return listCompiles;
+	}
+
+	const head = source.slice(0, open);
+	const signature = prepareForEngine(`${head}(${parameters})`);
+	// Method sources only compile inside an object literal, private methods only inside a class.
+	const forms =
+		body === "{" ? [`({${signature}{}})`, `(class{${signature}{}})`, `(${signature}{})`] : [`(${signature}=>{})`];
+	let unknown = false;
+	for (const form of forms) {
+		const result = compiles("", form);
+		if (result === true) {
+			return true;
+		}
+		unknown ||= result === undefined;
+	}
+	return unknown ? undefined : false;
+}
+
+/**
+ * Tries every `(` and `)` pair, in source order, until the engine accepts one as the parameter list. A `(` before the
+ * real one sits inside the method name, so the text before it is never a complete head. A `)` before the real one
+ * leaves an unbalanced or unterminated list, which never compiles. So the first pair the engine accepts is the right one.
+ */
+function searchParameterList(source: string): ParameterListSpan | undefined {
+	const closes: number[] = [];
+	for (let i = source.indexOf(")"); i !== -1; i = source.indexOf(")", i + 1)) {
+		closes.push(i);
+	}
+
+	let budget = PARAMETER_LIST_SEARCH_LIMIT;
+	for (let open = source.indexOf("("); open !== -1; open = source.indexOf("(", open + 1)) {
+		for (const close of closes) {
+			if (close < open) {
+				continue;
+			}
+			budget -= 1;
+			const result = budget < 0 ? undefined : checkParameterList(source, { open, close });
+			if (result === undefined) {
+				return undefined;
+			}
+			if (result) {
+				return { open, close };
+			}
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Splits a parameter list into its parameters. With the engine, each parameter ends at the first comma whose prefix
+ * is a parameter list: a comma inside a parameter always sits in brackets, a literal or a comment, so the text before
+ * it is unbalanced or ends inside that literal or comment. Without the engine, or for a parameter that only compiles
+ * inside its class, it falls back to the scanner.
+ */
+function splitParameters(parameterList: string): string[] | undefined {
+	const parts: string[] = [];
+	let start = 0;
+
+	for (let comma = parameterList.indexOf(","); comma !== -1; comma = parameterList.indexOf(",", comma + 1)) {
+		const result = isParameterListText(parameterList.slice(start, comma));
+		if (result === undefined) {
+			return splitTopLevel(parameterList, ",");
+		}
+		if (result) {
+			parts.push(parameterList.slice(start, comma));
+			start = comma + 1;
+		}
+	}
+
+	const last = parameterList.slice(start);
+	if (isParameterListText(last) === false) {
+		return splitTopLevel(parameterList, ",");
+	}
+	parts.push(last);
+	return parts;
+}
+
+// Whitespace and comments. Before a parameter's `=` no `/` can divide, so every `/` there starts a comment.
+const SPACE_OR_COMMENTS = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n\r]*(?:\r?\n|$))*`;
+// A parameter bound to a name: optional `...`, the name, then optionally `=` and its default value.
+const NAMED_PARAMETER = new RegExp(
+	String.raw`^${SPACE_OR_COMMENTS}(\.\.\.)?${SPACE_OR_COMMENTS}([\p{ID_Start}_$][\p{ID_Continue}$‌‍]*)${SPACE_OR_COMMENTS}(?:=([\s\S]*))?$`,
+	"u"
+);
+
 function parseFunctionParameter(parameterSource: string, index: number): ParsedParameter | undefined {
 	const normalizedSource = normalizeParameterSource(parameterSource);
 	if (!normalizedSource) {
 		return undefined;
 	}
 
-	const defaultValueIndex = findTopLevelCharacters(normalizedSource, "=")?.[0];
-	const defaultValueSource =
-		defaultValueIndex === undefined ? undefined : normalizedSource.slice(defaultValueIndex + 1).trim();
-	const bindingSource =
-		defaultValueIndex === undefined ? normalizedSource : normalizedSource.slice(0, defaultValueIndex).trim();
-	let candidate = bindingSource;
-	let isRest = false;
-	const summarizedSource = summarizeParameterSource(normalizedSource);
-
-	if (candidate.startsWith("...")) {
-		isRest = true;
-		candidate = candidate.slice(3).trim();
+	// The name is read from the start, so a default value the scanner misreads can't hide it.
+	const match = NAMED_PARAMETER.exec(parameterSource);
+	if (!match) {
+		return { kind: "unsupported", index, source: summarizeParameterSource(normalizedSource) };
 	}
 
-	if (candidate.startsWith("{") || candidate.startsWith("[")) {
-		return { kind: "unsupported", index, source: summarizedSource };
-	}
-
-	if (isIdentifier(candidate)) {
-		return {
-			kind: "named",
-			defaultValue: isRest ? undefined : parseDefaultValue(defaultValueSource),
-			index,
-			isRest,
-			name: candidate,
-		};
-	}
-
-	return { kind: "unsupported", index, source: summarizedSource };
+	const [, rest, name, defaultValueSource] = match;
+	const isRest = rest !== undefined;
+	return {
+		kind: "named",
+		defaultValue:
+			isRest || defaultValueSource === undefined
+				? undefined
+				: parseDefaultValue(normalizeParameterSource(defaultValueSource)),
+		index,
+		isRest,
+		name,
+	};
 }
 
 function isIdentifier(source: string): boolean {
@@ -721,6 +903,20 @@ function splitLiteralMembers(source: string): string[] | undefined {
 	return members.includes("") ? undefined : members;
 }
 
+const SIMPLE_STRING_ESCAPES: Readonly<Record<string, string>> = {
+	"'": "'",
+	'"': '"',
+	"\\": "\\",
+	b: "\b",
+	f: "\f",
+	n: "\n",
+	r: "\r",
+	t: "\t",
+	v: "\v",
+	0: "\0",
+};
+const HEX_STRING_ESCAPE_LENGTHS: Readonly<Record<string, number>> = { u: 4, x: 2 };
+
 function parseQuotedStringLiteral(source: string): string | undefined {
 	if (source.length < 2) {
 		return undefined;
@@ -744,67 +940,50 @@ function parseQuotedStringLiteral(source: string): string | undefined {
 			return undefined;
 		}
 
-		const escape = source[i];
-		switch (escape) {
-			case "'":
-			case '"':
-			case "\\":
-				result += escape;
-				break;
-			case "b":
-				result += "\b";
-				break;
-			case "f":
-				result += "\f";
-				break;
-			case "n":
-				result += "\n";
-				break;
-			case "r":
-				result += "\r";
-				break;
-			case "t":
-				result += "\t";
-				break;
-			case "v":
-				result += "\v";
-				break;
-			case "0":
-				result += "\0";
-				break;
-			case "u": {
-				const unicodeValue = source.slice(i + 1, i + 5);
-				if (!/^[0-9A-Fa-f]{4}$/u.test(unicodeValue)) {
-					return undefined;
-				}
-				result += String.fromCodePoint(parseInt(unicodeValue, 16));
-				i += 4;
-				break;
-			}
-			case "x": {
-				const hexValue = source.slice(i + 1, i + 3);
-				if (!/^[0-9A-Fa-f]{2}$/u.test(hexValue)) {
-					return undefined;
-				}
-				result += String.fromCodePoint(parseInt(hexValue, 16));
-				i += 2;
-				break;
-			}
-			default:
-				return undefined;
+		const escape = parseStringEscape(source, i);
+		if (!escape) {
+			return undefined;
 		}
+		result += escape.value;
+		i += escape.extraLength;
 	}
 
 	return result;
 }
 
 /**
- * Finds the end of a comment, string literal or template literal that starts at `start`. The scanners below use this
- * to skip text whose punctuation has no syntactic meaning, such as a `)` inside a string.
+ * Parses the escape sequence whose character after the backslash is at `index`.
  *
+ * @returns The escaped value and how many characters it uses beyond `index`, or `undefined` if it isn't supported.
+ */
+function parseStringEscape(source: string, index: number): { extraLength: number; value: string } | undefined {
+	const escape = source[index];
+	const simple = SIMPLE_STRING_ESCAPES[escape];
+	if (simple !== undefined) {
+		return { extraLength: 0, value: simple };
+	}
+
+	const length = HEX_STRING_ESCAPE_LENGTHS[escape];
+	if (length === undefined) {
+		return undefined;
+	}
+
+	const hexValue = source.slice(index + 1, index + 1 + length);
+	if (hexValue.length !== length || !/^[0-9A-Fa-f]+$/u.test(hexValue)) {
+		return undefined;
+	}
+	return { extraLength: length, value: String.fromCodePoint(parseInt(hexValue, 16)) };
+}
+
+/**
+ * Finds the end of a comment, string, template or regular expression literal that starts at `start`. The scanners below
+ * use this to skip text whose punctuation has no syntactic meaning, such as a `)` inside a string or a `]` inside a regex.
+ *
+ * @param previousCodeIndex The index of the last code character before `start`, skipping comments and whitespace, or
+ * `-1` if there is none. It tells a `/` that starts a regex from one that divides.
  * @returns The index of the span's last character, `-1` if the span is unterminated, or `undefined` if `start` is ordinary code.
  */
-function findOpaqueSpanEnd(source: string, start: number): number | undefined {
+function findOpaqueSpanEnd(source: string, start: number, previousCodeIndex: number): number | undefined {
 	const char = source[start];
 	const next = source[start + 1];
 
@@ -824,6 +1003,91 @@ function findOpaqueSpanEnd(source: string, start: number): number | undefined {
 
 	if (char === "`") {
 		return findTemplateLiteralEnd(source, start);
+	}
+
+	if (char === "/" && canStartRegexLiteral(source, previousCodeIndex)) {
+		return findRegexLiteralEnd(source, start);
+	}
+
+	return undefined;
+}
+
+function isCommentStart(source: string, index: number): boolean {
+	return source[index] === "/" && (source[index + 1] === "/" || source[index + 1] === "*");
+}
+
+const IDENTIFIER_PART = /[\p{ID_Continue}$‌‍]/u;
+// Keywords after which a `/` starts a regular expression instead of dividing. `of`, `await` and `yield` can also be
+// variable names, but only `of` is common enough as one to leave out.
+const KEYWORDS_BEFORE_EXPRESSION: ReadonlySet<string> = new Set([
+	"await",
+	"case",
+	"delete",
+	"do",
+	"else",
+	"in",
+	"instanceof",
+	"new",
+	"return",
+	"throw",
+	"typeof",
+	"void",
+	"yield",
+]);
+
+/**
+ * Tells a regular expression from a division by the code before the `/`, ignoring comments. After a value, such as a
+ * name, number, literal or closing bracket, it divides. Anywhere else, such as after `(`, `,`, `=`, `=>` or `return`, it
+ * starts a regex.
+ */
+function canStartRegexLiteral(source: string, previousCodeIndex: number): boolean {
+	if (previousCodeIndex < 0) {
+		return true;
+	}
+
+	const end = previousCodeIndex;
+	const previous = source[end];
+	if (/[)\]}"'`]/u.test(previous)) {
+		return false;
+	}
+	// After `++` or `--` a `/` always divides, since a regex can't follow them.
+	if ((previous === "+" || previous === "-") && source[end - 1] === previous) {
+		return false;
+	}
+	if (!IDENTIFIER_PART.test(previous)) {
+		return true;
+	}
+
+	let wordStart = end;
+	while (wordStart > 0 && IDENTIFIER_PART.test(source[wordStart - 1])) {
+		wordStart -= 1;
+	}
+	return source[wordStart - 1] !== "." && KEYWORDS_BEFORE_EXPRESSION.has(source.slice(wordStart, end + 1));
+}
+
+/**
+ * Finds the closing `/` of a regular expression literal, skipping escapes and character classes such as `[/\]]`.
+ *
+ * @returns Its index, or `undefined` if the line ends first, in which case the `/` is treated as ordinary code.
+ */
+function findRegexLiteralEnd(source: string, start: number): number | undefined {
+	let inCharacterClass = false;
+
+	for (let i = start + 1; i < source.length; i++) {
+		const char = source[i];
+		if (char === "\n" || char === "\r") {
+			return undefined;
+		}
+
+		if (char === "\\") {
+			i += 1;
+		} else if (char === "[") {
+			inCharacterClass = true;
+		} else if (char === "]") {
+			inCharacterClass = false;
+		} else if (char === "/" && !inCharacterClass) {
+			return i;
+		}
 	}
 
 	return undefined;
@@ -857,51 +1121,98 @@ function findTemplateLiteralEnd(source: string, start: number): number {
 	return -1;
 }
 
-function findInterpolationEnd(source: string, openBraceIndex: number): number {
-	let depth = 0;
-	for (let i = openBraceIndex; i < source.length; i++) {
-		const spanEnd = findOpaqueSpanEnd(source, i);
-		if (spanEnd !== undefined) {
-			if (spanEnd === -1) {
-				return -1;
-			}
-			i = spanEnd;
-		} else if (source[i] === "{") {
-			depth += 1;
-		} else if (source[i] === "}") {
-			depth -= 1;
-			if (depth === 0) {
-				return i;
-			}
+/**
+ * Calls `visit` with each index of `source`, from `start`, that holds code rather than a comment or a string, template
+ * or regex literal, until `visit` returns `true`. Along the way it tracks the last code character, so that a `/` after
+ * a comment is still told apart correctly as a regex or a division.
+ *
+ * @returns `false` if a comment or literal is unterminated, otherwise `true`.
+ */
+function scanCode(source: string, start: number, visit: (index: number) => boolean): boolean {
+	let previousCodeIndex = -1;
+
+	for (let i = start; i < source.length; i++) {
+		const spanEnd = findOpaqueSpanEnd(source, i, previousCodeIndex);
+		if (spanEnd === -1) {
+			return false;
 		}
-	}
-	return -1;
-}
-
-function findMatchingClosingParen(source: string, openParenIndex: number): number {
-	let depth = 0;
-
-	for (let i = openParenIndex; i < source.length; i++) {
-		const spanEnd = findOpaqueSpanEnd(source, i);
 		if (spanEnd !== undefined) {
-			if (spanEnd === -1) {
-				return -1;
+			if (!isCommentStart(source, i)) {
+				previousCodeIndex = spanEnd;
 			}
 			i = spanEnd;
 			continue;
 		}
 
+		if (visit(i)) {
+			return true;
+		}
+		if (!/\s/u.test(source[i])) {
+			previousCodeIndex = i;
+		}
+	}
+
+	return true;
+}
+
+function findInterpolationEnd(source: string, openBraceIndex: number): number {
+	let depth = 0;
+	let end = -1;
+	const complete = scanCode(source, openBraceIndex, i => {
+		if (source[i] === "{") {
+			depth += 1;
+		} else if (source[i] === "}") {
+			depth -= 1;
+			if (depth === 0) {
+				end = i;
+				return true;
+			}
+		}
+		return false;
+	});
+	return complete ? end : -1;
+}
+
+/**
+ * Finds the `(` that opens a function's parameter list, skipping a computed method key. Babel's decorator transform,
+ * as used by Playwright when `useDefineForClassFields` is on, can put the decorator calls of a whole class into a
+ * computed key of its first method: `async [(_aDecs = step("Open {{url}}"), "a")](url) {}`.
+ *
+ * @returns The index of the `(`, or `-1` if there is none or the source is unterminated.
+ */
+function findParameterListStart(source: string): number {
+	let bracketDepth = 0;
+	let start = -1;
+	const complete = scanCode(source, 0, i => {
+		if (source[i] === "[") {
+			bracketDepth += 1;
+		} else if (source[i] === "]") {
+			bracketDepth -= 1;
+		} else if (source[i] === "(" && bracketDepth === 0) {
+			start = i;
+			return true;
+		}
+		return false;
+	});
+	return complete ? start : -1;
+}
+
+function findMatchingClosingParen(source: string, openParenIndex: number): number {
+	let depth = 0;
+	let end = -1;
+	const complete = scanCode(source, openParenIndex, i => {
 		if (source[i] === "(") {
 			depth += 1;
 		} else if (source[i] === ")") {
 			depth -= 1;
 			if (depth === 0) {
-				return i;
+				end = i;
+				return true;
 			}
 		}
-	}
-
-	return -1;
+		return false;
+	});
+	return complete ? end : -1;
 }
 
 /**
@@ -911,17 +1222,7 @@ function findMatchingClosingParen(source: string, openParenIndex: number): numbe
 function findTopLevelCharacters(source: string, character: string): number[] | undefined {
 	const positions: number[] = [];
 	let depth = 0;
-
-	for (let i = 0; i < source.length; i++) {
-		const spanEnd = findOpaqueSpanEnd(source, i);
-		if (spanEnd !== undefined) {
-			if (spanEnd === -1) {
-				return undefined;
-			}
-			i = spanEnd;
-			continue;
-		}
-
+	const complete = scanCode(source, 0, i => {
 		const char = source[i];
 		if (char === character && depth === 0) {
 			positions.push(i);
@@ -929,13 +1230,12 @@ function findTopLevelCharacters(source: string, character: string): number[] | u
 			depth += 1;
 		} else if (char === ")" || char === "}" || char === "]") {
 			depth -= 1;
-			if (depth < 0) {
-				return undefined;
-			}
 		}
-	}
+		// A closing bracket without an opening one makes the source unbalanced, so stop there.
+		return depth < 0;
+	});
 
-	return depth === 0 ? positions : undefined;
+	return complete && depth === 0 ? positions : undefined;
 }
 
 function splitTopLevel(source: string, delimiter: string): string[] | undefined {
@@ -956,16 +1256,25 @@ function splitTopLevel(source: string, delimiter: string): string[] | undefined 
 
 function stripComments(source: string): string {
 	let result = "";
+	let previousCodeIndex = -1;
+
 	for (let i = 0; i < source.length; i++) {
-		const spanEnd = findOpaqueSpanEnd(source, i);
+		const spanEnd = findOpaqueSpanEnd(source, i, previousCodeIndex);
 		if (spanEnd === undefined) {
 			result += source[i];
+			if (!/\s/u.test(source[i])) {
+				previousCodeIndex = i;
+			}
 			continue;
 		}
 
 		const lastIndex = spanEnd === -1 ? source.length - 1 : spanEnd;
+		const isComment = isCommentStart(source, i);
 		// A comment still separates tokens, so it becomes a space. Literals are copied unchanged.
-		result += source[i] === "/" ? " " : source.slice(i, lastIndex + 1);
+		result += isComment ? " " : source.slice(i, lastIndex + 1);
+		if (!isComment) {
+			previousCodeIndex = lastIndex;
+		}
 		i = lastIndex;
 	}
 	return result;
@@ -1015,6 +1324,17 @@ function truncatePlaceholderValue(value: string): string {
 	return `${value.slice(0, MAX_PLACEHOLDER_LENGTH)}… (${value.length - MAX_PLACEHOLDER_LENGTH} more characters)`;
 }
 
+function resolveIndexPlaceholder(methodName: string, index: number, args: unknown[]): unknown {
+	if (isNaN(index) || index < 0 || index >= args.length) {
+		throw new Error(
+			`Parameter index '${index}' is out of bounds in method '${methodName}'. ` +
+				`This method received ${args.length} argument(s), but the @step decorator references index ${index}. ` +
+				`Please check your @step decorator placeholders.`
+		);
+	}
+	return args[index];
+}
+
 function resolvePlaceholderToken(
 	methodName: string,
 	token: PlaceholderToken,
@@ -1023,15 +1343,7 @@ function resolvePlaceholderToken(
 	values: Record<string, (...args: unknown[]) => unknown>
 ): unknown {
 	if (token.kind === "index") {
-		const index = token.index;
-		if (isNaN(index) || index < 0 || index >= args.length) {
-			throw new Error(
-				`Parameter index '${index}' is out of bounds in method '${methodName}'. ` +
-					`This method received ${args.length} argument(s), but the @step decorator references index ${index}. ` +
-					`Please check your @step decorator placeholders.`
-			);
-		}
-		return args[index];
+		return resolveIndexPlaceholder(methodName, token.index, args);
 	}
 
 	if (token.kind === "value") {

@@ -3,11 +3,16 @@ import { expect, Locator, Page } from "@playwright/test";
 import { step, getStepInfo } from "../../src";
 
 export class MenuPom {
-	private readonly parent: Locator = this._page.getByLabel("Main");
-	private readonly menuLeft: Locator = this.parent.locator(".theme-layout-navbar-left");
-	private readonly navbarItem: Locator = this.menuLeft.locator(".navbar__item");
+	private readonly parent: Locator;
+	private readonly menuLeft: Locator;
+	private readonly navbarItem: Locator;
 
-	constructor(private readonly _page: Page) {}
+	// Assigned here rather than in field initializers, which run before `_page` is set when useDefineForClassFields is on.
+	constructor(private readonly _page: Page) {
+		this.parent = _page.getByLabel("Main");
+		this.menuLeft = this.parent.locator(".theme-layout-navbar-left");
+		this.navbarItem = this.menuLeft.locator(".navbar__item");
+	}
 
 	@step("Assert the navbar items are as expected")
 	async assertNavbarItems(expectedItems: string[]): Promise<void> {

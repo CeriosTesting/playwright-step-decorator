@@ -8,7 +8,7 @@ import { expect, test } from "@playwright/test";
 type Package = typeof import("../src");
 type RecordedStep = { location?: { file: string }; title: string };
 
-const distPath = (file: string) => resolve(__dirname, "..", "dist", file);
+const distPath = (file: string): string => resolve(__dirname, "..", "dist", file);
 const loadCjs = (): Package => createRequire(__filename)(distPath("index.cjs")) as Package;
 const loadEsm = (): Promise<Package> => import(pathToFileURL(distPath("index.mjs")).href) as Promise<Package>;
 
@@ -22,7 +22,7 @@ const recordedSteps: RecordedStep[] = [];
 const realStep = test.step;
 test.beforeEach(() => {
 	recordedSteps.length = 0;
-	const recordingStep = (title: string, body: never, options?: { location?: { file: string } }) => {
+	const recordingStep = (title: string, body: never, options?: { location?: { file: string } }): unknown => {
 		recordedSteps.push({ title, location: options?.location });
 		return (realStep as (...args: unknown[]) => unknown)(title, body, options);
 	};
@@ -35,12 +35,12 @@ test.afterEach(() => {
 for (const [name, load] of builds) {
 	test.describe(`${name} build`, () => {
 		test("reports a step with the formatted title and the caller's location", async () => {
-			const { step } = await load();
+			const { step, stepResult } = await load();
 			class Page {
 				@step("Login as {{user.name}} ([[1]], __role__)", { values: { role: (_user, role) => role.toUpperCase() } })
-				async login(user: { name: string }, role: string): Promise<string> {
+				login(user: { name: string }, role: string): Promise<string> {
 					void role;
-					return user.name;
+					return stepResult(user.name);
 				}
 			}
 
@@ -74,7 +74,7 @@ for (const [name, load] of builds) {
 			const { step } = await load();
 			class Page {
 				@step("Fail")
-				async fail(): Promise<void> {
+				fail(): Promise<void> {
 					throw new Error("boom");
 				}
 			}
@@ -83,6 +83,29 @@ for (const [name, load] of builds) {
 			expect(error.message).toBe("boom");
 			expect(error.stack).toContain("smoke.test.ts");
 			expect(error.stack).not.toMatch(/dist[/\\]index\.(?:cjs|mjs)/u);
+		});
+
+		test("reads the parameters behind a computed method key", async () => {
+			const { step } = await load();
+			// Babel's decorator transform can put the decorator calls of a class into a computed key of its first method.
+			// Build that source by hand so that the transpiler can't rewrite it.
+			// oxlint-disable-next-line no-implied-eval
+			const { open } = new Function(
+				'const step = d => d; let _openDecs; return { async [(_openDecs = step("Open (x) [y]"), "open")](url) {} };'
+			)() as { open: (url: string) => Promise<void> };
+			const context = {
+				kind: "method",
+				name: "open",
+				addInitializer: () => {},
+				// oxlint-disable-next-line typescript-eslint/no-explicit-any
+				access: {} as any,
+				metadata: {},
+				static: false,
+				private: false,
+			} as ClassMethodDecoratorContext<unknown, typeof open>;
+
+			await step("Open {{url}}")(open, context)("/home");
+			expect(recordedSteps.map(recorded => recorded.title)).toEqual(["Open /home"]);
 		});
 
 		test("throws at class definition for a broken placeholder", async () => {
@@ -105,14 +128,14 @@ test("shares the step context between the CommonJS and ES module builds", async 
 
 	class FromCjs {
 		@cjs.step("Started by CommonJS")
-		async run(): Promise<boolean> {
-			return esm.getStepInfo() !== undefined;
+		run(): Promise<boolean> {
+			return cjs.stepResult(esm.getStepInfo() !== undefined);
 		}
 	}
 	class FromEsm {
 		@esm.step("Started by ES module")
-		async run(): Promise<boolean> {
-			return cjs.getStepInfo() !== undefined;
+		run(): Promise<boolean> {
+			return esm.stepResult(cjs.getStepInfo() !== undefined);
 		}
 	}
 
