@@ -805,9 +805,11 @@ function parseStringEscape(source: string, index: number): { extraLength: number
  * Finds the end of a comment, string, template or regular expression literal that starts at `start`. The scanners below
  * use this to skip text whose punctuation has no syntactic meaning, such as a `)` inside a string or a `]` inside a regex.
  *
+ * @param previousCodeIndex The index of the last code character before `start`, skipping comments and whitespace, or
+ * `-1` if there is none. It tells a `/` that starts a regex from one that divides.
  * @returns The index of the span's last character, `-1` if the span is unterminated, or `undefined` if `start` is ordinary code.
  */
-function findOpaqueSpanEnd(source: string, start: number): number | undefined {
+function findOpaqueSpanEnd(source: string, start: number, previousCodeIndex: number): number | undefined {
 	const char = source[start];
 	const next = source[start + 1];
 
@@ -829,7 +831,7 @@ function findOpaqueSpanEnd(source: string, start: number): number | undefined {
 		return findTemplateLiteralEnd(source, start);
 	}
 
-	if (char === "/" && canStartRegexLiteral(source, start)) {
+	if (char === "/" && canStartRegexLiteral(source, previousCodeIndex)) {
 		return findRegexLiteralEnd(source, start);
 	}
 
@@ -860,18 +862,16 @@ const KEYWORDS_BEFORE_EXPRESSION: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Tells a regular expression from a division by the token before the `/`. After a value, such as a name, number,
- * literal or closing bracket, it divides. Anywhere else, such as after `(`, `,`, `=`, `=>` or `return`, it starts a regex.
+ * Tells a regular expression from a division by the code before the `/`, ignoring comments. After a value, such as a
+ * name, number, literal or closing bracket, it divides. Anywhere else, such as after `(`, `,`, `=`, `=>` or `return`, it
+ * starts a regex.
  */
-function canStartRegexLiteral(source: string, slashIndex: number): boolean {
-	let end = slashIndex - 1;
-	while (end >= 0 && /\s/u.test(source[end])) {
-		end -= 1;
-	}
-	if (end < 0) {
+function canStartRegexLiteral(source: string, previousCodeIndex: number): boolean {
+	if (previousCodeIndex < 0) {
 		return true;
 	}
 
+	const end = previousCodeIndex;
 	const previous = source[end];
 	if (/[)\]}"'`]/u.test(previous)) {
 		return false;
@@ -943,25 +943,56 @@ function findTemplateLiteralEnd(source: string, start: number): number {
 	return -1;
 }
 
-function findInterpolationEnd(source: string, openBraceIndex: number): number {
-	let depth = 0;
-	for (let i = openBraceIndex; i < source.length; i++) {
-		const spanEnd = findOpaqueSpanEnd(source, i);
+/**
+ * Calls `visit` with each index of `source`, from `start`, that holds code rather than a comment or a string, template
+ * or regex literal, until `visit` returns `true`. Along the way it tracks the last code character, so that a `/` after
+ * a comment is still told apart correctly as a regex or a division.
+ *
+ * @returns `false` if a comment or literal is unterminated, otherwise `true`.
+ */
+function scanCode(source: string, start: number, visit: (index: number) => boolean): boolean {
+	let previousCodeIndex = -1;
+
+	for (let i = start; i < source.length; i++) {
+		const spanEnd = findOpaqueSpanEnd(source, i, previousCodeIndex);
+		if (spanEnd === -1) {
+			return false;
+		}
 		if (spanEnd !== undefined) {
-			if (spanEnd === -1) {
-				return -1;
+			if (!isCommentStart(source, i)) {
+				previousCodeIndex = spanEnd;
 			}
 			i = spanEnd;
-		} else if (source[i] === "{") {
+			continue;
+		}
+
+		if (visit(i)) {
+			return true;
+		}
+		if (!/\s/u.test(source[i])) {
+			previousCodeIndex = i;
+		}
+	}
+
+	return true;
+}
+
+function findInterpolationEnd(source: string, openBraceIndex: number): number {
+	let depth = 0;
+	let end = -1;
+	const complete = scanCode(source, openBraceIndex, i => {
+		if (source[i] === "{") {
 			depth += 1;
 		} else if (source[i] === "}") {
 			depth -= 1;
 			if (depth === 0) {
-				return i;
+				end = i;
+				return true;
 			}
 		}
-	}
-	return -1;
+		return false;
+	});
+	return complete ? end : -1;
 }
 
 /**
@@ -973,53 +1004,37 @@ function findInterpolationEnd(source: string, openBraceIndex: number): number {
  */
 function findParameterListStart(source: string): number {
 	let bracketDepth = 0;
-
-	for (let i = 0; i < source.length; i++) {
-		const spanEnd = findOpaqueSpanEnd(source, i);
-		if (spanEnd !== undefined) {
-			if (spanEnd === -1) {
-				return -1;
-			}
-			i = spanEnd;
-			continue;
-		}
-
+	let start = -1;
+	const complete = scanCode(source, 0, i => {
 		if (source[i] === "[") {
 			bracketDepth += 1;
 		} else if (source[i] === "]") {
 			bracketDepth -= 1;
 		} else if (source[i] === "(" && bracketDepth === 0) {
-			return i;
+			start = i;
+			return true;
 		}
-	}
-
-	return -1;
+		return false;
+	});
+	return complete ? start : -1;
 }
 
 function findMatchingClosingParen(source: string, openParenIndex: number): number {
 	let depth = 0;
-
-	for (let i = openParenIndex; i < source.length; i++) {
-		const spanEnd = findOpaqueSpanEnd(source, i);
-		if (spanEnd !== undefined) {
-			if (spanEnd === -1) {
-				return -1;
-			}
-			i = spanEnd;
-			continue;
-		}
-
+	let end = -1;
+	const complete = scanCode(source, openParenIndex, i => {
 		if (source[i] === "(") {
 			depth += 1;
 		} else if (source[i] === ")") {
 			depth -= 1;
 			if (depth === 0) {
-				return i;
+				end = i;
+				return true;
 			}
 		}
-	}
-
-	return -1;
+		return false;
+	});
+	return complete ? end : -1;
 }
 
 /**
@@ -1029,17 +1044,7 @@ function findMatchingClosingParen(source: string, openParenIndex: number): numbe
 function findTopLevelCharacters(source: string, character: string): number[] | undefined {
 	const positions: number[] = [];
 	let depth = 0;
-
-	for (let i = 0; i < source.length; i++) {
-		const spanEnd = findOpaqueSpanEnd(source, i);
-		if (spanEnd !== undefined) {
-			if (spanEnd === -1) {
-				return undefined;
-			}
-			i = spanEnd;
-			continue;
-		}
-
+	const complete = scanCode(source, 0, i => {
 		const char = source[i];
 		if (char === character && depth === 0) {
 			positions.push(i);
@@ -1047,13 +1052,12 @@ function findTopLevelCharacters(source: string, character: string): number[] | u
 			depth += 1;
 		} else if (char === ")" || char === "}" || char === "]") {
 			depth -= 1;
-			if (depth < 0) {
-				return undefined;
-			}
 		}
-	}
+		// A closing bracket without an opening one makes the source unbalanced, so stop there.
+		return depth < 0;
+	});
 
-	return depth === 0 ? positions : undefined;
+	return complete && depth === 0 ? positions : undefined;
 }
 
 function splitTopLevel(source: string, delimiter: string): string[] | undefined {
@@ -1074,16 +1078,25 @@ function splitTopLevel(source: string, delimiter: string): string[] | undefined 
 
 function stripComments(source: string): string {
 	let result = "";
+	let previousCodeIndex = -1;
+
 	for (let i = 0; i < source.length; i++) {
-		const spanEnd = findOpaqueSpanEnd(source, i);
+		const spanEnd = findOpaqueSpanEnd(source, i, previousCodeIndex);
 		if (spanEnd === undefined) {
 			result += source[i];
+			if (!/\s/u.test(source[i])) {
+				previousCodeIndex = i;
+			}
 			continue;
 		}
 
 		const lastIndex = spanEnd === -1 ? source.length - 1 : spanEnd;
+		const isComment = isCommentStart(source, i);
 		// A comment still separates tokens, so it becomes a space. Literals are copied unchanged.
-		result += isCommentStart(source, i) ? " " : source.slice(i, lastIndex + 1);
+		result += isComment ? " " : source.slice(i, lastIndex + 1);
+		if (!isComment) {
+			previousCodeIndex = lastIndex;
+		}
 		i = lastIndex;
 	}
 	return result;

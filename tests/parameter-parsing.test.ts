@@ -243,4 +243,20 @@ test.describe("step decorator - computed method keys", () => {
 		await decorateRaw("{{name}} {{ratio}}", method, "verifyA")(undefined, undefined, "a", 0.5);
 		expect(collectedSteps[0]).toBe("a 0.5");
 	});
+
+	test("should tell a regex from a division by the code before a comment", async () => {
+		const methods = evaluate<Record<string, RawMethod>>(`{
+			async blockComment(half = 4 /* note */ / 2, name = "/") {},
+			async lineComment(half = 4 // note (
+				/ 2, name = "/") {},
+			async regexAfterComment(pattern = /* note */ /[)]/u, name) {},
+			async regexInTemplate(label = \`\${/* ( */ /[)\`]/u.source}\`, name) {}
+		}`);
+
+		await decorateRaw("Block {{name}}", methods.blockComment, "blockComment")(undefined, "a");
+		await decorateRaw("Line {{name}}", methods.lineComment, "lineComment")(undefined, "b");
+		await decorateRaw("Regex {{name}}", methods.regexAfterComment, "regexAfterComment")(undefined, "c");
+		await decorateRaw("Template {{name}}", methods.regexInTemplate, "regexInTemplate")(undefined, "d");
+		expect(collectedSteps).toEqual(["Block a", "Line b", "Regex c", "Template d"]);
+	});
 });
