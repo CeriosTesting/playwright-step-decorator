@@ -1,6 +1,6 @@
 {
 	"$schema": "./node_modules/oxlint/configuration_schema.json",
-	"ignorePatterns": ["dist", "temp"],
+	"ignorePatterns": ["dist", "temp", "tests-types"],
 	"options": {
 		"typeAware": true
 	},
@@ -23,7 +23,7 @@
 	},
 	"overrides": [
 		{
-			"files": ["tests/**", "tests-types/**", "tests-dist/**"],
+			"files": ["tests/**", "tests-dist/**"],
 			"rules": {
 				"typescript/no-meaningless-void-operator": "off"
 			}
