@@ -123,3 +123,102 @@ test.describe("step decorator - parameter parsing", () => {
 		expect(collectedSteps[0]).toBe("15000 0.5 65535");
 	});
 });
+
+type RawMethod = (this: unknown, ...args: unknown[]) => Promise<void>;
+
+/**
+ * Evaluates raw JavaScript so that Playwright's transpiler can't rewrite it. Babel's decorator transform can put the
+ * decorator calls of a whole class into a computed key of its first method, such as
+ * `async [(_aDecs = step("..."), "a")](text) {}`, so the method's source starts with that key.
+ */
+const evaluate = <T>(expression: string): T =>
+	// oxlint-disable-next-line no-implied-eval
+	new Function(`const step = description => description;
+let _ref, _aDecs, _bDecs;
+return (${expression});`)() as T;
+
+const decorateRaw = (description: string, method: RawMethod, name: string): RawMethod =>
+	step(description)(method, {
+		kind: "method",
+		name,
+		addInitializer: () => {},
+		// oxlint-disable-next-line typescript-eslint/no-explicit-any
+		access: {} as any,
+		metadata: {},
+		static: false,
+		private: false,
+	});
+
+test.describe("step decorator - computed method keys", () => {
+	setupMockStep();
+
+	test("should skip an inline computed key that holds the class's decorator calls", async () => {
+		const method = evaluate<Record<string, RawMethod>>(
+			`{ async [(_aDecs = step("Verify '{{text}}' (a) [b]"), _bDecs = step(\`Font "{{name}}" ) ] (\`), "verifyA")](text) {} }`
+		).verifyA;
+
+		await decorateRaw("Verify '{{text}}'", method, "verifyA")("abc");
+		expect(collectedSteps[0]).toBe("Verify 'abc'");
+	});
+
+	test("should skip a hoisted computed key", async () => {
+		const method = evaluate<Record<string, RawMethod>>(`(_ref = "verifyA", { async [_ref](text) {} })`).verifyA;
+
+		await decorateRaw("Verify {{text}}", method, "verifyA")("abc");
+		expect(collectedSteps[0]).toBe("Verify abc");
+	});
+
+	test("should still parse methods with a plain or quoted name", async () => {
+		const methods = evaluate<Record<string, RawMethod>>(`{ async verifyA(text) {}, async "a(b[c"(name) {} }`);
+
+		await decorateRaw("Verify {{text}}", methods.verifyA, "verifyA")("abc");
+		await decorateRaw("Name {{name}}", methods["a(b[c"], "a(b[c")("def");
+		expect(collectedSteps).toEqual(["Verify abc", "Name def"]);
+	});
+
+	test("should check index placeholders against the real parameters behind a computed key", async () => {
+		const method = evaluate<Record<string, RawMethod>>(
+			`{ async [(_aDecs = step("[[0]]"), _bDecs = step("[[1]]"), "verifyA")](text) {} }`
+		).verifyA;
+
+		await decorateRaw("Verify [[0]]", method, "verifyA")("abc");
+		expect(collectedSteps[0]).toBe("Verify abc");
+		expect(() => decorateRaw("Verify [[1]]", method, "verifyA")).toThrow(
+			"Parameter index '1' is out of bounds in method 'verifyA'. This method declares 1 parameter(s)"
+		);
+	});
+
+	test("should not treat 'arguments' in a computed key as a use of arguments", () => {
+		const method = evaluate<Record<string, RawMethod>>(
+			`{ async [(_aDecs = step("Pass the arguments"), "verifyA")](text) {} }`
+		).verifyA;
+
+		expect(() => decorateRaw("Verify [[1]]", method, "verifyA")).toThrow(
+			"Parameter index '1' is out of bounds in method 'verifyA'"
+		);
+	});
+
+	test("should read rest and default parameters behind a computed key", async () => {
+		const method = evaluate<Record<string, RawMethod>>(
+			`{ async [(_aDecs = step("(x)"), "verifyA")](first = "x(y)", ...rest) {} }`
+		).verifyA;
+
+		await decorateRaw("{{first}} {{rest}}", method, "verifyA")(undefined, "a", "b");
+		expect(collectedSteps[0]).toBe('x(y) ["a","b"]');
+	});
+
+	test("should read static, generator and setter methods behind a computed key", async () => {
+		const MyClass = evaluate<{ verifyA: RawMethod; prototype: Record<string, RawMethod> }>(`class {
+			static async [(_aDecs = step("(a)"), "verifyA")](text) {}
+			async *[(_bDecs = step("(b)"), "generate")](count) {}
+			set [(_ref = "(c)", "value")](next) {}
+		}`);
+		// oxlint-disable-next-line typescript-eslint/unbound-method -- the decorator receives the setter unbound.
+		const setter = Object.getOwnPropertyDescriptor(MyClass.prototype, "value")?.set as RawMethod;
+
+		await decorateRaw("Static {{text}}", MyClass.verifyA, "verifyA")("a");
+		await decorateRaw("Generate {{count}}", MyClass.prototype.generate, "generate")(2);
+		await decorateRaw("Set {{next}}", setter, "value")("c");
+		expect(collectedSteps).toEqual(["Static a", "Generate 2", "Set c"]);
+	});
+});

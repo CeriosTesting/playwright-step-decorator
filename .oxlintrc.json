@@ -20,5 +20,13 @@
 		"typescript/no-unnecessary-type-assertion": "error",
 		"typescript/prefer-nullish-coalescing": "error",
 		"typescript/require-await": "error"
-	}
+	},
+	"overrides": [
+		{
+			"files": ["tests/**", "tests-types/**", "tests-dist/**"],
+			"rules": {
+				"typescript/no-meaningless-void-operator": "off"
+			}
+		}
+	]
 }

@@ -56,14 +56,14 @@
 	},
 	"devDependencies": {
 		"@arethetypeswrong/cli": "^0.18.5",
-		"@changesets/cli": "^3.0.3",
-		"@playwright/test": "^1.64.1",
-		"@types/node": "^26.6.6",
+		"@changesets/cli": "^3.1.0",
+		"@playwright/test": "^1.65.1",
+		"@types/node": "^26.6.11",
 		"npm-check-updates": "^23.1.1",
-		"oxfmt": "^0.76.0",
-		"oxlint": "^1.91.0",
-		"oxlint-tsgolint": "^7.0.2005",
-		"tsdown": "^0.23.5",
+		"oxfmt": "^0.80.0",
+		"oxlint": "^1.95.0",
+		"oxlint-tsgolint": "^7.0.2009",
+		"tsdown": "^0.23.7",
 		"typescript": "^7.0.2"
 	},
 	"peerDependencies": {

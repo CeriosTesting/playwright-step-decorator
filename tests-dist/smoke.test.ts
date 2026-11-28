@@ -85,6 +85,29 @@ for (const [name, load] of builds) {
 			expect(error.stack).not.toMatch(/dist[/\\]index\.(?:cjs|mjs)/u);
 		});
 
+		test("reads the parameters behind a computed method key", async () => {
+			const { step } = await load();
+			// Babel's decorator transform can put the decorator calls of a class into a computed key of its first method.
+			// Build that source by hand so that the transpiler can't rewrite it.
+			// oxlint-disable-next-line no-implied-eval
+			const { open } = new Function(
+				'const step = d => d; let _openDecs; return { async [(_openDecs = step("Open (x) [y]"), "open")](url) {} };'
+			)() as { open: (url: string) => Promise<void> };
+			const context = {
+				kind: "method",
+				name: "open",
+				addInitializer: () => {},
+				// oxlint-disable-next-line typescript-eslint/no-explicit-any
+				access: {} as any,
+				metadata: {},
+				static: false,
+				private: false,
+			} as ClassMethodDecoratorContext<unknown, typeof open>;
+
+			await step("Open {{url}}")(open, context)("/home");
+			expect(recordedSteps.map(recorded => recorded.title)).toEqual(["Open /home"]);
+		});
+
 		test("throws at class definition for a broken placeholder", async () => {
 			const { step } = await load();
 			expect(() => {

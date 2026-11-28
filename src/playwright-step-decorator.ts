@@ -425,7 +425,7 @@ function createNamedParameterLookup(
 		return new Map();
 	}
 
-	const parsedParameters = parseFunctionParameters(target);
+	const parsedParameters = parseFunctionParameters(target.toString());
 	if (!parsedParameters) {
 		throw new Error(
 			`Unable to parse the parameter list for method '${methodName}' while resolving named @step placeholders (${namedPlaceholderRoots.join(", ")}). ` +
@@ -483,11 +483,17 @@ function validateIndexPlaceholders(target: Function, methodName: string, tokens:
 	}
 
 	const source = target.toString();
-	if (source.includes("[native code]") || /\barguments\b/u.test(source)) {
+	if (source.includes("[native code]")) {
 		return;
 	}
 
-	const parameters = parseFunctionParameters(target);
+	// A computed key before the parameter list can hold other step descriptions, so it is left out of this check.
+	const parameterListStart = findParameterListStart(source);
+	if (/\barguments\b/u.test(parameterListStart === -1 ? source : source.slice(parameterListStart))) {
+		return;
+	}
+
+	const parameters = parseFunctionParameters(source);
 	if (!parameters || parameters.some(isRestParameter)) {
 		return;
 	}
@@ -526,9 +532,8 @@ function validateValueSelectors(
 	}
 }
 
-function parseFunctionParameters(target: Function): ParsedParameter[] | undefined {
-	const fnStr = target.toString();
-	const openParenIndex = fnStr.indexOf("(");
+function parseFunctionParameters(fnStr: string): ParsedParameter[] | undefined {
+	const openParenIndex = findParameterListStart(fnStr);
 	if (openParenIndex === -1) {
 		return undefined;
 	}
@@ -873,6 +878,38 @@ function findInterpolationEnd(source: string, openBraceIndex: number): number {
 			}
 		}
 	}
+	return -1;
+}
+
+/**
+ * Finds the `(` that opens a function's parameter list, skipping a computed method key. Babel's decorator transform,
+ * as used by Playwright when `useDefineForClassFields` is on, can put the decorator calls of a whole class into a
+ * computed key of its first method: `async [(_aDecs = step("Open {{url}}"), "a")](url) {}`.
+ *
+ * @returns The index of the `(`, or `-1` if there is none or the source is unterminated.
+ */
+function findParameterListStart(source: string): number {
+	let bracketDepth = 0;
+
+	for (let i = 0; i < source.length; i++) {
+		const spanEnd = findOpaqueSpanEnd(source, i);
+		if (spanEnd !== undefined) {
+			if (spanEnd === -1) {
+				return -1;
+			}
+			i = spanEnd;
+			continue;
+		}
+
+		if (source[i] === "[") {
+			bracketDepth += 1;
+		} else if (source[i] === "]") {
+			bracketDepth -= 1;
+		} else if (source[i] === "(" && bracketDepth === 0) {
+			return i;
+		}
+	}
+
 	return -1;
 }
 

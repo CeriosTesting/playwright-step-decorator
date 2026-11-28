@@ -1,0 +1,10 @@
+{
+	// Playwright enables "useDefineForClassFields" for ES2022 and later targets. Its Babel decorator transform then puts
+	// the decorator calls of a class into a computed key of the first method, which these tests cover.
+	"extends": "../../tsconfig.json",
+	"compilerOptions": {
+		"rootDir": "../..",
+		"useDefineForClassFields": true
+	},
+	"include": ["."]
+}
