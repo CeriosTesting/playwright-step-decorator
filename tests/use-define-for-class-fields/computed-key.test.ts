@@ -67,4 +67,26 @@ test.describe("step decorator - useDefineForClassFields", () => {
 		await new Launcher().close("charmap");
 		expect(collectedSteps).toEqual(["Launch charmap", "Close charmap"]);
 	});
+
+	test("should resolve placeholders when a value selector in the computed key uses regex literals", async () => {
+		class Browser {
+			@step("Open {{url}} on __host__", {
+				values: { host: (url: string) => url.split(/[?#\]]/u)[0].replace(/^https?:\/\//u, "") },
+			})
+			open(url: string): Promise<void> {
+				void url;
+				return stepResult();
+			}
+
+			@step("Close {{tab}}")
+			close(tab: string): Promise<void> {
+				void tab;
+				return stepResult();
+			}
+		}
+
+		await new Browser().open("https://example.com/path?q=1");
+		await new Browser().close("main");
+		expect(collectedSteps).toEqual(["Open https://example.com/path?q=1 on example.com/path", "Close main"]);
+	});
 });

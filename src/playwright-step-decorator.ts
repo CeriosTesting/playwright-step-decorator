@@ -802,8 +802,8 @@ function parseStringEscape(source: string, index: number): { extraLength: number
 }
 
 /**
- * Finds the end of a comment, string literal or template literal that starts at `start`. The scanners below use this
- * to skip text whose punctuation has no syntactic meaning, such as a `)` inside a string.
+ * Finds the end of a comment, string, template or regular expression literal that starts at `start`. The scanners below
+ * use this to skip text whose punctuation has no syntactic meaning, such as a `)` inside a string or a `]` inside a regex.
  *
  * @returns The index of the span's last character, `-1` if the span is unterminated, or `undefined` if `start` is ordinary code.
  */
@@ -827,6 +827,89 @@ function findOpaqueSpanEnd(source: string, start: number): number | undefined {
 
 	if (char === "`") {
 		return findTemplateLiteralEnd(source, start);
+	}
+
+	if (char === "/" && canStartRegexLiteral(source, start)) {
+		return findRegexLiteralEnd(source, start);
+	}
+
+	return undefined;
+}
+
+function isCommentStart(source: string, index: number): boolean {
+	return source[index] === "/" && (source[index + 1] === "/" || source[index + 1] === "*");
+}
+
+const IDENTIFIER_PART = /[\p{ID_Continue}$‌‍]/u;
+// Keywords after which a `/` starts a regular expression instead of dividing.
+const KEYWORDS_BEFORE_EXPRESSION: ReadonlySet<string> = new Set([
+	"await",
+	"case",
+	"delete",
+	"do",
+	"else",
+	"in",
+	"instanceof",
+	"new",
+	"of",
+	"return",
+	"throw",
+	"typeof",
+	"void",
+	"yield",
+]);
+
+/**
+ * Tells a regular expression from a division by the token before the `/`. After a value, such as a name, number,
+ * literal or closing bracket, it divides. Anywhere else, such as after `(`, `,`, `=`, `=>` or `return`, it starts a regex.
+ */
+function canStartRegexLiteral(source: string, slashIndex: number): boolean {
+	let end = slashIndex - 1;
+	while (end >= 0 && /\s/u.test(source[end])) {
+		end -= 1;
+	}
+	if (end < 0) {
+		return true;
+	}
+
+	const previous = source[end];
+	if (/[)\]}"'`]/u.test(previous)) {
+		return false;
+	}
+	if (!IDENTIFIER_PART.test(previous)) {
+		return true;
+	}
+
+	let wordStart = end;
+	while (wordStart > 0 && IDENTIFIER_PART.test(source[wordStart - 1])) {
+		wordStart -= 1;
+	}
+	return source[wordStart - 1] !== "." && KEYWORDS_BEFORE_EXPRESSION.has(source.slice(wordStart, end + 1));
+}
+
+/**
+ * Finds the closing `/` of a regular expression literal, skipping escapes and character classes such as `[/\]]`.
+ *
+ * @returns Its index, or `undefined` if the line ends first, in which case the `/` is treated as ordinary code.
+ */
+function findRegexLiteralEnd(source: string, start: number): number | undefined {
+	let inCharacterClass = false;
+
+	for (let i = start + 1; i < source.length; i++) {
+		const char = source[i];
+		if (char === "\n" || char === "\r") {
+			return undefined;
+		}
+
+		if (char === "\\") {
+			i += 1;
+		} else if (char === "[") {
+			inCharacterClass = true;
+		} else if (char === "]") {
+			inCharacterClass = false;
+		} else if (char === "/" && !inCharacterClass) {
+			return i;
+		}
 	}
 
 	return undefined;
@@ -1000,7 +1083,7 @@ function stripComments(source: string): string {
 
 		const lastIndex = spanEnd === -1 ? source.length - 1 : spanEnd;
 		// A comment still separates tokens, so it becomes a space. Literals are copied unchanged.
-		result += source[i] === "/" ? " " : source.slice(i, lastIndex + 1);
+		result += isCommentStart(source, i) ? " " : source.slice(i, lastIndex + 1);
 		i = lastIndex;
 	}
 	return result;

@@ -221,4 +221,26 @@ test.describe("step decorator - computed method keys", () => {
 		await decorateRaw("Set {{next}}", setter, "value")("c");
 		expect(collectedSteps).toEqual(["Static a", "Generate 2", "Set c"]);
 	});
+
+	test("should skip regex literals in a computed key", async () => {
+		const methods = evaluate<Record<string, RawMethod>>(`{
+			async [/]/.source](text) {},
+			async [(_aDecs = step(url => url.replace(/^https?:\\/\\//u, "")), "open")](url) {},
+			async [(_bDecs = step(text => /["'\`[(]/.test(text)), "quoted")](text) {}
+		}`);
+
+		await decorateRaw("Bracket {{text}}", methods["]"], "]")("a");
+		await decorateRaw("Open {{url}}", methods.open, "open")("b");
+		await decorateRaw("Quoted {{text}}", methods.quoted, "quoted")("c");
+		expect(collectedSteps).toEqual(["Bracket a", "Open b", "Quoted c"]);
+	});
+
+	test("should skip regex literals in parameter defaults and still treat / after a value as division", async () => {
+		const method = evaluate<Record<string, RawMethod>>(
+			`{ async verifyA(pattern = /[)\\/,]/u, half = 4 / 2, name, ratio = half / 2 /* ) */) {} }`
+		).verifyA;
+
+		await decorateRaw("{{name}} {{ratio}}", method, "verifyA")(undefined, undefined, "a", 0.5);
+		expect(collectedSteps[0]).toBe("a 0.5");
+	});
 });
