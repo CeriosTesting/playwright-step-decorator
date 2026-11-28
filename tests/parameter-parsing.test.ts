@@ -276,6 +276,27 @@ test.describe("step decorator - computed method keys", () => {
 		expect(collectedSteps[0]).toBe("Name c");
 	});
 
+	test("should not split parameters at a comma inside a line comment", async () => {
+		// A line comment that is still open at the end of a prefix is closed by the line break the engine adds after a
+		// parameter list, so `first // note` compiles on its own. The comma inside the comment must still not split.
+		const methods = evaluate<Record<string, RawMethod>>(`{
+			async lineComment(first // note, extra
+				, name) {},
+			async htmlComment(first <!-- note, extra
+				, name) {},
+			async closingInComment(first // ) {, extra
+				, name) {}
+		}`);
+
+		await decorateRaw("Line {{name}}", methods.lineComment, "lineComment")("a", "b");
+		await decorateRaw("Html {{name}}", methods.htmlComment, "htmlComment")("a", "c");
+		await decorateRaw("Closing {{name}}", methods.closingInComment, "closingInComment")("a", "d");
+		expect(collectedSteps).toEqual(["Line b", "Html c", "Closing d"]);
+		expect(() => decorateRaw("[[2]]", methods.lineComment, "lineComment")).toThrow(
+			"Parameter index '2' is out of bounds in method 'lineComment'. This method declares 2 parameter(s)"
+		);
+	});
+
 	test("should read an arrow function parameter without parentheses", async () => {
 		const method = evaluate<RawMethod>(`user => ((first, second) => first + second)(user, "")`);
 

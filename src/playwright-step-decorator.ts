@@ -579,6 +579,17 @@ function compiles(parameters: string, body: string): boolean | undefined {
 }
 
 /**
+ * Whether `text` is exactly a parameter list. The first compile parses it on its own, so nothing in it can close the
+ * list early and reach outside it. But the engine ends that list with a line break, which closes a line comment still
+ * open at the end of `text`, so `first // note` would pass. The second compile has no such line break, so the open
+ * comment swallows the closing `){})` and fails.
+ */
+function isParameterListText(text: string): boolean | undefined {
+	const alone = compiles(text, "");
+	return alone === true ? compiles("", `(function(${text}){})`) : alone;
+}
+
+/**
  * Finds the parentheses around a function's parameter list. The scanner can't always tell a `/` that divides from one
  * that starts a regex, so its answer is checked with the engine. If the engine rejects it, the engine searches for the
  * split instead. The scanner's answer is the last resort, for parameters that only compile inside their class, such as
@@ -608,7 +619,7 @@ function checkParameterList(source: string, { open, close }: ParameterListSpan):
 	}
 
 	const parameters = source.slice(open + 1, close);
-	const listCompiles = compiles(parameters, "");
+	const listCompiles = isParameterListText(parameters);
 	if (listCompiles !== true) {
 		return listCompiles;
 	}
@@ -661,16 +672,16 @@ function searchParameterList(source: string): ParameterListSpan | undefined {
 
 /**
  * Splits a parameter list into its parameters. With the engine, each parameter ends at the first comma whose prefix
- * compiles: a comma inside a parameter always sits in brackets, a literal or a comment, so the text before it never
- * compiles on its own. Without the engine, or for a parameter that only compiles inside its class, it falls back to
- * the scanner.
+ * is a parameter list: a comma inside a parameter always sits in brackets, a literal or a comment, so the text before
+ * it is unbalanced or ends inside that literal or comment. Without the engine, or for a parameter that only compiles
+ * inside its class, it falls back to the scanner.
  */
 function splitParameters(parameterList: string): string[] | undefined {
 	const parts: string[] = [];
 	let start = 0;
 
 	for (let comma = parameterList.indexOf(","); comma !== -1; comma = parameterList.indexOf(",", comma + 1)) {
-		const result = compiles(parameterList.slice(start, comma), "");
+		const result = isParameterListText(parameterList.slice(start, comma));
 		if (result === undefined) {
 			return splitTopLevel(parameterList, ",");
 		}
@@ -681,7 +692,7 @@ function splitParameters(parameterList: string): string[] | undefined {
 	}
 
 	const last = parameterList.slice(start);
-	if (compiles(last, "") === false) {
+	if (isParameterListText(last) === false) {
 		return splitTopLevel(parameterList, ",");
 	}
 	parts.push(last);
