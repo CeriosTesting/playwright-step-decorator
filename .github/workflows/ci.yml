@@ -81,6 +81,27 @@ jobs:
       - name: Type check the consumer
         run: npm run typecheck:consumer
 
+  # Runs the test suite the way Playwright compiles ES2022+ projects. With useDefineForClassFields on, its Babel
+  # decorator transform emits different code, such as the decorator calls in a computed key of the first method.
+  define-class-fields:
+    name: Tests with useDefineForClassFields
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: "npm"
+
+      - name: Install dependencies
+        run: |
+          npm ci
+          npx playwright install chromium
+
+      - name: Run tests
+        run: npm run test:define-class-fields
+
   # Runs the test suite on the lowest Playwright version the peer dependency range allows.
   minimum-playwright:
     name: Tests on Playwright 1.51.0

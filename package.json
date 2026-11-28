@@ -47,6 +47,7 @@
 		"lint": "oxlint --type-aware --type-check",
 		"release": "changeset publish",
 		"test": "playwright test",
+		"test:define-class-fields": "playwright test --tsconfig tsconfig.define-class-fields.json",
 		"test:dist": "npm run build && playwright test --config playwright.dist.config.ts",
 		"typecheck": "tsc --noEmit",
 		"typecheck:consumer": "tsc -p tests-types",
