@@ -334,3 +334,29 @@ test.describe("step decorator - computed method keys", () => {
 		expect(collectedSteps[0]).toBe("Open a in b");
 	});
 });
+
+test.describe("step decorator - unreadable signatures", () => {
+	setupMockStep();
+
+	test("should reject calls of a method whose parameter list can't be read, without failing the class", async () => {
+		// Stands in for any signature the parser can't read. The class must still load, so other methods keep working.
+		const unreadable = function (this: unknown, value: string): Promise<void> {
+			void value;
+			return stepResult();
+		};
+		unreadable.toString = (): string => "not a function source";
+		const working = function (this: unknown, value: string): Promise<void> {
+			void value;
+			return stepResult();
+		};
+
+		const decorateUnreadable = (): RawMethod => decorateRaw("Value {{value}}", unreadable as RawMethod, "unreadable");
+		expect(decorateUnreadable).not.toThrow();
+		await expect(decorateUnreadable()("a")).rejects.toThrow(
+			"Unable to parse the parameter list for method 'unreadable' while resolving named @step placeholders (value)"
+		);
+
+		await decorateRaw("Value {{value}}", working as RawMethod, "working")("b");
+		expect(collectedSteps).toEqual(["Value b"]);
+	});
+});

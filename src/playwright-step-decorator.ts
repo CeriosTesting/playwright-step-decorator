@@ -164,6 +164,7 @@ export function stepResult(valueOrFactory?: unknown): Promise<unknown> {
  * - An index placeholder is beyond the arguments that were passed.
  * - A property in a placeholder doesn't exist, or an omitted default value can't be printed.
  * - A selector throws or returns a promise. Selectors must be synchronous.
+ * - The method uses named placeholders, but its parameter list uses syntax the decorator can't read.
  */
 export function step(): GenericStepDecorator;
 export function step(options: StepOptions): GenericStepDecorator;
@@ -200,6 +201,9 @@ function createStepDecorator(description?: string, options?: RuntimeStepOptions)
 		// Async so that a description that can't be resolved for this call rejects instead of throwing synchronously.
 		return async function replacementMethod(this: This, ...args: Args) {
 			const methodName = getMethodName(this, context);
+			if (isUnparseableSignature(parameterLookup)) {
+				throw unparseableSignatureError(methodName, parameterLookup);
+			}
 			const formattedDescription = description
 				? formatDescription(methodName, description, tokens, parameterLookup, args, values)
 				: methodName;
@@ -413,11 +417,26 @@ function isValidValuePlaceholderKey(key: string): boolean {
 	return key !== "" && !/[ \t\n{}[\]]/u.test(key);
 }
 
+/** Named placeholders of a method whose parameter list couldn't be parsed. Each call of the method rejects. */
+type UnparseableSignature = { unparseablePlaceholders: string[] };
+
+function isUnparseableSignature(lookup: NamedParameterLookup | UnparseableSignature): lookup is UnparseableSignature {
+	return "unparseablePlaceholders" in lookup;
+}
+
+function unparseableSignatureError(methodName: string, { unparseablePlaceholders }: UnparseableSignature): Error {
+	return new Error(
+		`Unable to parse the parameter list for method '${methodName}' while resolving named @step placeholders (${unparseablePlaceholders.join(", ")}). ` +
+			`Named placeholders support identifier parameters, default values, and rest parameters. ` +
+			`Use index placeholders like [[0]] when the signature uses destructuring or other unsupported syntax.`
+	);
+}
+
 function createNamedParameterLookup(
 	target: Function,
 	methodName: string,
 	tokens: PlaceholderToken[]
-): Map<string, { defaultValue?: ParsedDefaultValue; index: number; isRest: boolean }> {
+): Map<string, { defaultValue?: ParsedDefaultValue; index: number; isRest: boolean }> | UnparseableSignature {
 	const namedPlaceholderRoots = Array.from(
 		new Set(tokens.flatMap(token => (token.kind === "named" ? [token.path.split(".")[0]] : [])))
 	);
@@ -427,11 +446,9 @@ function createNamedParameterLookup(
 
 	const parsedParameters = parseFunctionParameters(target.toString());
 	if (!parsedParameters) {
-		throw new Error(
-			`Unable to parse the parameter list for method '${methodName}' while resolving named @step placeholders (${namedPlaceholderRoots.join(", ")}). ` +
-				`Named placeholders support identifier parameters, default values, and rest parameters. ` +
-				`Use index placeholders like [[0]] when the signature uses destructuring or other unsupported syntax.`
-		);
+		// Not a mistake in the description but a signature this parser can't read. Failing here would stop every spec
+		// that imports the class from loading, so only calls of this method fail.
+		return { unparseablePlaceholders: namedPlaceholderRoots };
 	}
 
 	const parameterLookup = new Map<string, { defaultValue?: ParsedDefaultValue; index: number; isRest: boolean }>();
@@ -585,8 +602,22 @@ function compiles(parameters: string, body: string): boolean | undefined {
  * comment swallows the closing `){})` and fails.
  */
 function isParameterListText(text: string): boolean | undefined {
-	const alone = compiles(text, "");
-	return alone === true ? compiles("", `(function(${text}){})`) : alone;
+	const prepared = prepareForEngine(text);
+	const alone = compiles(prepared, "");
+	return alone === true ? compiles("", `(function(${prepared}){})`) : alone;
+}
+
+/**
+ * Rewrites syntax that only compiles in its original place, so that the engine can check it on its own: private names
+ * (`#secret`) become plain names, `super` becomes `this` and `import.meta` an identifier. Every character keeps its
+ * index, so positions found in the result apply to the original. Text inside strings and comments changes too, which
+ * doesn't change whether the text compiles.
+ */
+function prepareForEngine(text: string): string {
+	return text
+		.replace(/#/gu, "_")
+		.replace(/\bsuper\b/gu, "this ")
+		.replace(/\bimport[ \t]*\.[ \t]*meta\b/gu, match => "_".repeat(match.length));
 }
 
 /**
@@ -625,7 +656,7 @@ function checkParameterList(source: string, { open, close }: ParameterListSpan):
 	}
 
 	const head = source.slice(0, open);
-	const signature = `${head}(${parameters})`;
+	const signature = prepareForEngine(`${head}(${parameters})`);
 	// Method sources only compile inside an object literal, private methods only inside a class.
 	const forms =
 		body === "{" ? [`({${signature}{}})`, `(class{${signature}{}})`, `(${signature}{})`] : [`(${signature}=>{})`];
@@ -699,41 +730,38 @@ function splitParameters(parameterList: string): string[] | undefined {
 	return parts;
 }
 
+// Whitespace and comments. Before a parameter's `=` no `/` can divide, so every `/` there starts a comment.
+const SPACE_OR_COMMENTS = String.raw`(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n\r]*(?:\r?\n|$))*`;
+// A parameter bound to a name: optional `...`, the name, then optionally `=` and its default value.
+const NAMED_PARAMETER = new RegExp(
+	String.raw`^${SPACE_OR_COMMENTS}(\.\.\.)?${SPACE_OR_COMMENTS}([\p{ID_Start}_$][\p{ID_Continue}$‌‍]*)${SPACE_OR_COMMENTS}(?:=([\s\S]*))?$`,
+	"u"
+);
+
 function parseFunctionParameter(parameterSource: string, index: number): ParsedParameter | undefined {
 	const normalizedSource = normalizeParameterSource(parameterSource);
 	if (!normalizedSource) {
 		return undefined;
 	}
 
-	const defaultValueIndex = findTopLevelCharacters(normalizedSource, "=")?.[0];
-	const defaultValueSource =
-		defaultValueIndex === undefined ? undefined : normalizedSource.slice(defaultValueIndex + 1).trim();
-	const bindingSource =
-		defaultValueIndex === undefined ? normalizedSource : normalizedSource.slice(0, defaultValueIndex).trim();
-	let candidate = bindingSource;
-	let isRest = false;
-	const summarizedSource = summarizeParameterSource(normalizedSource);
-
-	if (candidate.startsWith("...")) {
-		isRest = true;
-		candidate = candidate.slice(3).trim();
+	// The name is read from the start, so a default value the scanner misreads can't hide it.
+	const match = NAMED_PARAMETER.exec(parameterSource);
+	if (!match) {
+		return { kind: "unsupported", index, source: summarizeParameterSource(normalizedSource) };
 	}
 
-	if (candidate.startsWith("{") || candidate.startsWith("[")) {
-		return { kind: "unsupported", index, source: summarizedSource };
-	}
-
-	if (isIdentifier(candidate)) {
-		return {
-			kind: "named",
-			defaultValue: isRest ? undefined : parseDefaultValue(defaultValueSource),
-			index,
-			isRest,
-			name: candidate,
-		};
-	}
-
-	return { kind: "unsupported", index, source: summarizedSource };
+	const [, rest, name, defaultValueSource] = match;
+	const isRest = rest !== undefined;
+	return {
+		kind: "named",
+		defaultValue:
+			isRest || defaultValueSource === undefined
+				? undefined
+				: parseDefaultValue(normalizeParameterSource(defaultValueSource)),
+		index,
+		isRest,
+		name,
+	};
 }
 
 function isIdentifier(source: string): boolean {
@@ -989,7 +1017,8 @@ function isCommentStart(source: string, index: number): boolean {
 }
 
 const IDENTIFIER_PART = /[\p{ID_Continue}$‌‍]/u;
-// Keywords after which a `/` starts a regular expression instead of dividing.
+// Keywords after which a `/` starts a regular expression instead of dividing. `of`, `await` and `yield` can also be
+// variable names, but only `of` is common enough as one to leave out.
 const KEYWORDS_BEFORE_EXPRESSION: ReadonlySet<string> = new Set([
 	"await",
 	"case",
@@ -999,7 +1028,6 @@ const KEYWORDS_BEFORE_EXPRESSION: ReadonlySet<string> = new Set([
 	"in",
 	"instanceof",
 	"new",
-	"of",
 	"return",
 	"throw",
 	"typeof",
@@ -1020,6 +1048,10 @@ function canStartRegexLiteral(source: string, previousCodeIndex: number): boolea
 	const end = previousCodeIndex;
 	const previous = source[end];
 	if (/[)\]}"'`]/u.test(previous)) {
+		return false;
+	}
+	// After `++` or `--` a `/` always divides, since a regex can't follow them.
+	if ((previous === "+" || previous === "-") && source[end - 1] === previous) {
 		return false;
 	}
 	if (!IDENTIFIER_PART.test(previous)) {
