@@ -488,8 +488,8 @@ function validateIndexPlaceholders(target: Function, methodName: string, tokens:
 	}
 
 	// A computed key before the parameter list can hold other step descriptions, so it is left out of this check.
-	const parameterListStart = findParameterListStart(source);
-	if (/\barguments\b/u.test(parameterListStart === -1 ? source : source.slice(parameterListStart))) {
+	const parameterListStart = locateParameterList(source)?.open;
+	if (/\barguments\b/u.test(parameterListStart === undefined ? source : source.slice(parameterListStart))) {
 		return;
 	}
 
@@ -533,17 +533,17 @@ function validateValueSelectors(
 }
 
 function parseFunctionParameters(fnStr: string): ParsedParameter[] | undefined {
-	const openParenIndex = findParameterListStart(fnStr);
-	if (openParenIndex === -1) {
+	const bareArrowParameter = BARE_ARROW_PARAMETER.exec(fnStr)?.[1];
+	if (bareArrowParameter !== undefined) {
+		return [{ kind: "named", index: 0, isRest: false, name: bareArrowParameter }];
+	}
+
+	const span = locateParameterList(fnStr);
+	if (!span) {
 		return undefined;
 	}
 
-	const closeParenIndex = findMatchingClosingParen(fnStr, openParenIndex);
-	if (closeParenIndex === -1) {
-		return undefined;
-	}
-
-	const rawParameters = splitTopLevel(fnStr.slice(openParenIndex + 1, closeParenIndex), ",");
+	const rawParameters = splitParameters(fnStr.slice(span.open + 1, span.close));
 	if (!rawParameters) {
 		return undefined;
 	}
@@ -551,6 +551,141 @@ function parseFunctionParameters(fnStr: string): ParsedParameter[] | undefined {
 	return rawParameters
 		.map((parameter, index) => parseFunctionParameter(parameter, index))
 		.filter((parameter): parameter is ParsedParameter => parameter !== undefined);
+}
+
+// An arrow function whose only parameter has no parentheses, such as `user => user.name`.
+const BARE_ARROW_PARAMETER = /^\s*(?:async\s+)?([\p{ID_Start}_$][\p{ID_Continue}$‌‍]*)\s*=>/u;
+// What may follow a parameter list: whitespace and comments, then a function body or an arrow.
+const AFTER_PARAMETER_LIST = /^(?:\s|\/\*[\s\S]*?\*\/|\/\/[^\n]*(?:\n|$))*(\{|=>)/u;
+// Caps the compiles spent searching one method's source, so that a pathological source can't stall class definition.
+const PARAMETER_LIST_SEARCH_LIMIT = 2000;
+
+type ParameterListSpan = { open: number; close: number };
+
+/**
+ * Asks the JavaScript engine whether source text is valid by compiling it into a function that is never called, so no
+ * code from the decorated method runs. The engine parses `parameters` on its own, so it can't reach into `body`.
+ *
+ * @returns `true` if it compiles, `false` for a syntax error, or `undefined` if the runtime forbids compiling strings,
+ * for example under `--disallow-code-generation-from-strings`.
+ */
+function compiles(parameters: string, body: string): boolean | undefined {
+	try {
+		// oxlint-disable-next-line no-implied-eval, no-new-func -- compiled to check syntax, never called.
+		return typeof new Function(parameters, body) === "function";
+	} catch (error) {
+		return error instanceof SyntaxError ? false : undefined;
+	}
+}
+
+/**
+ * Finds the parentheses around a function's parameter list. The scanner can't always tell a `/` that divides from one
+ * that starts a regex, so its answer is checked with the engine. If the engine rejects it, the engine searches for the
+ * split instead. The scanner's answer is the last resort, for parameters that only compile inside their class, such as
+ * a default that reads a private field, and for runtimes that can't compile strings.
+ */
+function locateParameterList(source: string): ParameterListSpan | undefined {
+	const open = findParameterListStart(source);
+	const close = open === -1 ? -1 : findMatchingClosingParen(source, open);
+	const guess = close === -1 ? undefined : { open, close };
+
+	if (guess && checkParameterList(source, guess) !== false) {
+		return guess;
+	}
+	return searchParameterList(source) ?? guess;
+}
+
+/**
+ * Checks with the engine that `span` is the parameter list of `source`: the text before it is a complete function or
+ * method head, the text inside is a valid parameter list, and a body or arrow follows.
+ *
+ * @returns Whether it is, or `undefined` if the engine can't be asked.
+ */
+function checkParameterList(source: string, { open, close }: ParameterListSpan): boolean | undefined {
+	const body = AFTER_PARAMETER_LIST.exec(source.slice(close + 1))?.[1];
+	if (body === undefined) {
+		return false;
+	}
+
+	const parameters = source.slice(open + 1, close);
+	const listCompiles = compiles(parameters, "");
+	if (listCompiles !== true) {
+		return listCompiles;
+	}
+
+	const head = source.slice(0, open);
+	const signature = `${head}(${parameters})`;
+	// Method sources only compile inside an object literal, private methods only inside a class.
+	const forms =
+		body === "{" ? [`({${signature}{}})`, `(class{${signature}{}})`, `(${signature}{})`] : [`(${signature}=>{})`];
+	let unknown = false;
+	for (const form of forms) {
+		const result = compiles("", form);
+		if (result === true) {
+			return true;
+		}
+		unknown ||= result === undefined;
+	}
+	return unknown ? undefined : false;
+}
+
+/**
+ * Tries every `(` and `)` pair, in source order, until the engine accepts one as the parameter list. A `(` before the
+ * real one sits inside the method name, so the text before it is never a complete head. A `)` before the real one
+ * leaves an unbalanced or unterminated list, which never compiles. So the first pair the engine accepts is the right one.
+ */
+function searchParameterList(source: string): ParameterListSpan | undefined {
+	const closes: number[] = [];
+	for (let i = source.indexOf(")"); i !== -1; i = source.indexOf(")", i + 1)) {
+		closes.push(i);
+	}
+
+	let budget = PARAMETER_LIST_SEARCH_LIMIT;
+	for (let open = source.indexOf("("); open !== -1; open = source.indexOf("(", open + 1)) {
+		for (const close of closes) {
+			if (close < open) {
+				continue;
+			}
+			budget -= 1;
+			const result = budget < 0 ? undefined : checkParameterList(source, { open, close });
+			if (result === undefined) {
+				return undefined;
+			}
+			if (result) {
+				return { open, close };
+			}
+		}
+	}
+	return undefined;
+}
+
+/**
+ * Splits a parameter list into its parameters. With the engine, each parameter ends at the first comma whose prefix
+ * compiles: a comma inside a parameter always sits in brackets, a literal or a comment, so the text before it never
+ * compiles on its own. Without the engine, or for a parameter that only compiles inside its class, it falls back to
+ * the scanner.
+ */
+function splitParameters(parameterList: string): string[] | undefined {
+	const parts: string[] = [];
+	let start = 0;
+
+	for (let comma = parameterList.indexOf(","); comma !== -1; comma = parameterList.indexOf(",", comma + 1)) {
+		const result = compiles(parameterList.slice(start, comma), "");
+		if (result === undefined) {
+			return splitTopLevel(parameterList, ",");
+		}
+		if (result) {
+			parts.push(parameterList.slice(start, comma));
+			start = comma + 1;
+		}
+	}
+
+	const last = parameterList.slice(start);
+	if (compiles(last, "") === false) {
+		return splitTopLevel(parameterList, ",");
+	}
+	parts.push(last);
+	return parts;
 }
 
 function parseFunctionParameter(parameterSource: string, index: number): ParsedParameter | undefined {

@@ -259,4 +259,57 @@ test.describe("step decorator - computed method keys", () => {
 		await decorateRaw("Template {{name}}", methods.regexInTemplate, "regexInTemplate")(undefined, "d");
 		expect(collectedSteps).toEqual(["Block a", "Line b", "Regex c", "Template d"]);
 	});
+
+	test("should find the parameter list when the scanner mistakes a division for a regex", async () => {
+		// After `++` a `/` divides, but the scanner reads it as the start of a regex.
+		const method = evaluate<Record<string, RawMethod>>(`{ async verify(half = count++ / 2, name = "/") {} }`).verify;
+
+		await decorateRaw("Name {{name}}", method, "verify")(1, "a");
+		expect(collectedSteps[0]).toBe("Name a");
+	});
+
+	test("should not shift parameters when the scanner hides a comma in a mistaken regex", async () => {
+		// The scanner alone reads `/ 2, b = 1 /` as one regex, so it sees two parameters and maps `name` to `b`.
+		const method = evaluate<Record<string, RawMethod>>(`{ async verify(a = x++ / 2, b = 1 / 3, name) {} }`).verify;
+
+		await decorateRaw("Name {{name}}", method, "verify")("a", "b", "c");
+		expect(collectedSteps[0]).toBe("Name c");
+	});
+
+	test("should read an arrow function parameter without parentheses", async () => {
+		const method = evaluate<RawMethod>(`user => ((first, second) => first + second)(user, "")`);
+
+		await decorateRaw("User {{user}}", method, "user")("a");
+		expect(collectedSteps[0]).toBe("User a");
+	});
+
+	test("should fall back to the scanner for parameters that only compile inside their class", async () => {
+		const MyClass = evaluate<{ prototype: Record<string, RawMethod> }>(`class {
+			#secret = 1;
+			async verify(secret = this.#secret, name) {}
+		}`);
+		const methods = evaluate<Record<string, RawMethod>>(`{ async verify(parent = super.name, name) {} }`);
+
+		await decorateRaw("Private {{name}}", MyClass.prototype.verify, "verify")(1, "a");
+		await decorateRaw("Super {{name}}", methods.verify, "verify")(1, "b");
+		expect(collectedSteps).toEqual(["Private a", "Super b"]);
+	});
+
+	test("should fall back to the scanner when the runtime can't compile strings", async () => {
+		const methods = evaluate<Record<string, RawMethod>>(`{
+			async [(_aDecs = step("Open (x) [y]"), "open")](url, /* ( */ tab = ",") {}
+		}`);
+		const originalFunction = globalThis.Function;
+		const blockedFunction = function (): never {
+			throw new EvalError("Code generation from strings disallowed for this context");
+		};
+
+		Object.defineProperty(globalThis, "Function", { configurable: true, writable: true, value: blockedFunction });
+		try {
+			await decorateRaw("Open {{url}} in {{tab}}", methods.open, "open")("a", "b");
+		} finally {
+			Object.defineProperty(globalThis, "Function", { configurable: true, writable: true, value: originalFunction });
+		}
+		expect(collectedSteps[0]).toBe("Open a in b");
+	});
 });
